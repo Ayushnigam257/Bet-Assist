@@ -402,24 +402,28 @@ class DatabaseTests(unittest.TestCase):
                 0,
             )
 
-    def test_login_account_uses_hashed_password_and_authenticates(self) -> None:
-        self.assertFalse(self.database.has_login_account())
-        with self.assertRaises(ValueError):
-            self.database.create_login_account("operator", "short")
+    def test_obsolete_login_accounts_are_removed_on_upgrade(self) -> None:
+        with self.database.connect() as connection:
+            connection.execute(
+                """
+                CREATE TABLE login_account (
+                    id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    password_hash BLOB NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO login_account VALUES (1, 'old', X'01')"
+            )
 
-        self.database.create_login_account("operator", "strong-pass-123")
+        self.database = Database(self.database.path)
 
-        self.assertTrue(self.database.has_login_account())
-        self.assertTrue(self.database.authenticate("OPERATOR", "strong-pass-123"))
-        self.assertFalse(self.database.authenticate("operator", "wrong-pass"))
-        self.assertFalse(self.database.authenticate("unknown", "strong-pass-123"))
         with self.database.connect() as connection:
             row = connection.execute(
-                "SELECT password_salt, password_hash FROM login_account"
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'login_account'"
             ).fetchone()
-        self.assertNotEqual(row["password_hash"], b"strong-pass-123")
-        with self.assertRaises(ValueError):
-            self.database.create_login_account("another", "strong-pass-123")
+        self.assertIsNone(row)
 
     def test_saves_and_lists_match_user_and_entry(self) -> None:
         self.database.save_match(None, 101, "2026-11-14", "Falcons vs Hawks", "Falcons, Hawks")

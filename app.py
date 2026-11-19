@@ -1,21 +1,51 @@
 import csv
 import html
 import json
+import os
 import sqlite3
+import sys
 import tempfile
 import tkinter as tk
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Any, Callable
+from typing import Any
 import webbrowser
 
 from database import Database, USER_FIELDS
-from shared_login import authenticate as authenticate_shared_login
+from licensing import (
+    LicenseError,
+    format_time_left,
+    load_activation,
+    parse_utc,
+    read_machine_id,
+    validate_activation_record,
+)
 
 
-APP_DIR = Path(__file__).resolve().parent
-DB = Database(APP_DIR / "betting_assistant.db")
+APP_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+
+
+def default_database_path() -> Path:
+    if not getattr(sys, "frozen", False):
+        return APP_DIR / "betting_assistant.db"
+    local_app_data = Path(
+        os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")
+    )
+    target = local_app_data / "Bet-Assist" / "betting_assistant.db"
+    legacy = APP_DIR / "betting_assistant.db"
+    if legacy.is_file() and not target.exists():
+        Database(legacy).backup_to(target)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+DB = Database(default_database_path())
 
 COLORS = {
     "background": "#a9a9a9",
@@ -67,7 +97,7 @@ th {{ background: #e5e5e5; }}
 
 
 class BettingAssistant(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, license_record: dict[str, Any]) -> None:
         super().__init__()
         self.title("Betting Assistant Plus")
         self.geometry("1360x768")
@@ -139,19 +169,20 @@ class BettingAssistant(tk.Tk):
 
         self.match_rows: list[sqlite3.Row] = []
         self.user_rows: list[sqlite3.Row] = []
-        self.logged_in_username = ""
-        self.settings_unlocked = False
+        self.license_record = license_record
+        self.license_status_var = tk.StringVar()
         self.content = tk.Frame(self, bg=COLORS["background"])
         self.content.pack(fill="both", expand=True)
-        self.set_logged_out_menu()
-        self.show_login()
+        status_bar = tk.Frame(self, bg=COLORS["panel"], padx=8, pady=3)
+        status_bar.pack(fill="x", side="bottom")
+        ttk.Label(status_bar, textvariable=self.license_status_var).pack(
+            side="right"
+        )
+        self.set_application_menu()
+        self.show_page("Workspace")
+        self.refresh_license_status()
 
-    def set_logged_out_menu(self) -> None:
-        menu = tk.Menu(self, tearoff=False)
-        menu.add_command(label="Exit", command=self.destroy)
-        self.configure(menu=menu)
-
-    def set_logged_in_menu(self) -> None:
+    def set_application_menu(self) -> None:
         menu = tk.Menu(self, tearoff=False)
 
         def add_page_menu(label: str, items: tuple[tuple[str, str], ...]) -> None:
@@ -212,19 +243,15 @@ class BettingAssistant(tk.Tk):
         settling_menu = tk.Menu(menu, tearoff=False)
         settling_menu.add_command(
             label="Settling Transaction",
-            command=lambda: self.open_protected_setting(
-                self.open_settling_transaction
-            ),
+            command=self.open_settling_transaction,
         )
         settling_menu.add_command(
             label="Settling Report",
-            command=lambda: self.open_protected_setting(self.open_settling_report),
+            command=self.open_settling_report,
         )
         settling_menu.add_command(
             label="Commission Report",
-            command=lambda: self.open_protected_setting(
-                self.open_commission_report
-            ),
+            command=self.open_commission_report,
         )
         settling_menu.add_separator()
         settling_menu.add_command(
@@ -234,7 +261,7 @@ class BettingAssistant(tk.Tk):
         menu.add_cascade(label="Settling", menu=settling_menu)
         settings_menu = tk.Menu(menu, tearoff=False)
         settings_menu.add_command(
-            label="Login (Settings)", command=self.login_settings
+            label="License status", command=self.show_license_status
         )
         settings_menu.add_separator()
         settings_menu.add_command(
@@ -243,45 +270,33 @@ class BettingAssistant(tk.Tk):
         settings_menu.add_command(
             label="User References", command=lambda: self.show_page("Users")
         )
-        settings_menu.add_separator()
-        settings_menu.add_command(label="Log out", command=self.show_login)
         menu.add_cascade(label="Settings", menu=settings_menu)
         tools_menu = tk.Menu(menu, tearoff=False)
         tools_menu.add_command(
             label="Refresh",
-            command=lambda: self.run_protected_tool(
-                "Refresh F1", self.refresh_current_page
-            ),
+            command=self.refresh_current_page,
             accelerator="F1",
         )
         tools_menu.add_command(
             label="Add",
-            command=lambda: self.run_protected_tool("Add F12", self.open_add_tool),
+            command=self.open_add_tool,
             accelerator="F12",
         )
         tools_menu.add_command(
             label="Blank Data",
-            command=lambda: self.run_protected_tool(
-                "Blank Data", self.blank_application_data
-            ),
+            command=self.blank_application_data,
         )
         tools_menu.add_command(
             label="Import Old Data",
-            command=lambda: self.run_protected_tool(
-                "Import Old Data", self.import_old_data
-            ),
+            command=self.import_old_data,
         )
         tools_menu.add_command(
             label="Export Match",
-            command=lambda: self.run_protected_tool(
-                "Export Match", self.export_match
-            ),
+            command=self.export_match,
         )
         tools_menu.add_command(
             label="Unregister",
-            command=lambda: self.run_protected_tool(
-                "Unregister", self.unregister_application
-            ),
+            command=self.unregister_application,
         )
         tools_menu.add_separator()
         tools_menu.add_command(
@@ -291,141 +306,30 @@ class BettingAssistant(tk.Tk):
         menu.add_cascade(label="Tools", menu=tools_menu)
         menu.add_command(label="Exit", command=self.destroy)
         self.configure(menu=menu)
-        self.bind(
-            "<F1>",
-            lambda _event: self.run_protected_tool(
-                "Refresh F1", self.refresh_current_page
-            ),
-        )
-        self.bind(
-            "<F12>",
-            lambda _event: self.run_protected_tool(
-                "Add F12", self.open_add_tool
-            ),
-        )
+        self.bind("<F1>", lambda _event: self.refresh_current_page())
+        self.bind("<F12>", lambda _event: self.open_add_tool())
 
-    def show_login(self) -> None:
-        self.set_logged_out_menu()
-        self.settings_unlocked = False
-        self.logged_in_username = ""
-        for shortcut in ("<F1>", "<F5>", "<F6>", "<F12>", "<Shift-F6>"):
-            self.unbind(shortcut)
-        for widget in self.content.winfo_children():
-            widget.destroy()
-        self.content.configure(bg=COLORS["background"])
-
-        card = tk.Frame(
-            self.content,
-            bg=COLORS["panel"],
-            padx=24,
-            pady=20,
-            relief="groove",
-            bd=2,
-            highlightbackground=COLORS["border"],
-            highlightthickness=0,
-        )
-        card.place(relx=0.5, rely=0.46, anchor="center", width=370)
-        tk.Label(
-            card,
-            text="Welcome back",
-            bg=COLORS["panel"],
-            fg=COLORS["text"],
-            font=("Tahoma", 12, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
-            card,
-            text="Sign in to open your Betting Assistant.",
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            font=("Tahoma", 8),
-        ).pack(anchor="w", pady=(4, 14))
-
-        self.login_username_var = tk.StringVar()
-        self.login_password_var = tk.StringVar()
-        self.login_error_var = tk.StringVar()
-
-        def add_field(label: str, variable: tk.StringVar, masked: bool = False) -> None:
-            tk.Label(
-                card,
-                text=label,
-                bg=COLORS["panel"],
-                fg=COLORS["text"],
-                font=("Tahoma", 8),
-            ).pack(anchor="w", pady=(0, 5))
-            ttk.Entry(
-                card,
-                textvariable=variable,
-                show="*" if masked else "",
-                width=42,
-            ).pack(fill="x", pady=(0, 10), ipady=2)
-
-        add_field("Username", self.login_username_var)
-        add_field("Password", self.login_password_var, masked=True)
-
-        tk.Label(
-            card,
-            textvariable=self.login_error_var,
-            bg=COLORS["panel"],
-            fg="#b42318",
-            font=("Tahoma", 8),
-        ).pack(anchor="w", pady=(0, 8))
-        button = ttk.Button(
-            card,
-            text="Sign in",
-            style="Accent.TButton",
-            command=self.submit_login,
-        )
-        button.pack(fill="x")
-        self.bind("<Return>", lambda _event: self.submit_login())
-
-    def submit_login(self) -> None:
-        username = self.login_username_var.get()
-        password = self.login_password_var.get()
-        if not authenticate_shared_login(username, password):
-            self.login_error_var.set("Incorrect username or password.")
-            self.login_password_var.set("")
-            return
-        self.unbind("<Return>")
-        self.logged_in_username = username
-        self.set_logged_in_menu()
-        self.show_page("Workspace")
-
-    def login_settings(self) -> bool:
-        if self.settings_unlocked:
-            return True
-        password = simpledialog.askstring(
-            "Login (Settings)",
-            "Enter Password",
-            parent=self,
-            show="*",
-        )
-        if password is None:
-            return False
-        if not authenticate_shared_login(self.logged_in_username, password):
-            messagebox.showerror(
-                "Login failed", "Incorrect password.", parent=self
+    def refresh_license_status(self) -> None:
+        try:
+            validate_activation_record(
+                self.license_record, read_machine_id()
             )
-            return False
-        self.settings_unlocked = True
-        return True
-
-    def open_protected_setting(self, action: Callable[[], None]) -> None:
-        if self.login_settings():
-            action()
-
-    def run_protected_tool(self, title: str, action: Callable[[], None]) -> None:
-        password = simpledialog.askstring(
-            f"Login ({title})",
-            "Enter Password",
-            parent=self,
-            show="*",
+        except LicenseError as error:
+            messagebox.showerror("Activation expired", str(error), parent=self)
+            self.destroy()
+            return
+        plan = "Demo" if self.license_record["plan"] == "demo" else "License"
+        self.license_status_var.set(
+            f"{plan} | {format_time_left(self.license_record['expires_at'])}"
         )
-        if password is None:
-            return
-        if not authenticate_shared_login(self.logged_in_username, password):
-            messagebox.showerror("Login failed", "Incorrect password.", parent=self)
-            return
-        action()
+        self.after(60_000, self.refresh_license_status)
+
+    def show_license_status(self) -> None:
+        messagebox.showinfo(
+            "License status",
+            self.license_status_var.get(),
+            parent=self,
+        )
 
     def refresh_current_page(self) -> None:
         page = getattr(self, "current_page", "Entries")
@@ -4528,5 +4432,18 @@ class BettingAssistant(tk.Tk):
         refresh()
 
 
+def main() -> int:
+    try:
+        activation = load_activation()
+    except LicenseError as error:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("Activation required", str(error), parent=root)
+        root.destroy()
+        return 1
+    BettingAssistant(activation).mainloop()
+    return 0
+
+
 if __name__ == "__main__":
-    BettingAssistant().mainloop()
+    raise SystemExit(main())
