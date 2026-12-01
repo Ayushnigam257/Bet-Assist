@@ -1,10 +1,19 @@
+import csv
 import hashlib
+import hmac
 import json
 import math
+import secrets
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Iterator, Sequence
+
+
+TOOLS_PASSWORD_ITERATIONS = 310_000
+TOOLS_PASSWORD_MIN_LENGTH = 8
 
 
 USER_FIELDS = (
@@ -52,6 +61,62 @@ ENTRY_FIELDS = (
     "support",
     "charge",
 )
+
+
+@dataclass
+class UserEntryTotals:
+    name: str
+    charge: float = 0.0
+    team_a: float = 0.0
+    team_b: float = 0.0
+
+
+@dataclass
+class EntryTotals:
+    team_a: float = 0.0
+    team_b: float = 0.0
+    gross_amount: float = 0.0
+    total_charge: float = 0.0
+    entry_amounts: dict[int, tuple[float, float]] = field(default_factory=dict)
+    users: dict[int, UserEntryTotals] = field(default_factory=dict)
+
+
+def calculate_entry_totals(
+    rows: Sequence[sqlite3.Row], team_a: str, team_b: str
+) -> EntryTotals:
+    totals = EntryTotals()
+    team_a_key = team_a.strip().casefold()
+    team_b_key = team_b.strip().casefold()
+
+    for row in rows:
+        entry_id = int(row["id"])
+        user_id = int(row["user_id"])
+        entry_type = str(row["entry_type"]).casefold()
+        team = str(row["team"]).strip().casefold()
+        amount = float(row["amount"])
+        charge = float(row["charge"])
+
+        totals.gross_amount += amount
+        totals.total_charge += charge
+        user_totals = totals.users.setdefault(
+            user_id, UserEntryTotals(name=str(row["user_name"]))
+        )
+        user_totals.charge += charge
+
+        amount_a = 0.0
+        amount_b = 0.0
+        if entry_type == "match" and team_a_key and team == team_a_key:
+            amount_a = amount
+            totals.team_a += amount
+            user_totals.team_a += amount
+        elif entry_type == "match" and team_b_key and team == team_b_key:
+            amount_b = amount
+            totals.team_b += amount
+            user_totals.team_b += amount
+        totals.entry_amounts[entry_id] = (amount_a, amount_b)
+
+    return totals
+
 
 class Database:
     def __init__(self, path: str | Path):
@@ -198,6 +263,12 @@ class Database:
                     source_name TEXT NOT NULL,
                     imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+
+                CREATE TABLE IF NOT EXISTS tools_password (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    salt BLOB NOT NULL,
+                    password_hash BLOB NOT NULL
+                );
                 """
             )
             connection.execute("DROP TABLE IF EXISTS login_account")
@@ -234,6 +305,52 @@ class Database:
                     WHERE trim(state_ref) <> ''
                     """
                 )
+
+    def has_tools_password(self) -> bool:
+        with self.connect() as connection:
+            return (
+                connection.execute(
+                    "SELECT 1 FROM tools_password WHERE id = 1"
+                ).fetchone()
+                is not None
+            )
+
+    def set_tools_password(self, password: str) -> None:
+        if len(password) < TOOLS_PASSWORD_MIN_LENGTH:
+            raise ValueError(
+                f"Tools password must be at least {TOOLS_PASSWORD_MIN_LENGTH} characters."
+            )
+        salt = secrets.token_bytes(16)
+        password_hash = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt,
+            TOOLS_PASSWORD_ITERATIONS,
+        )
+        with self.connect() as connection:
+            connection.execute("DELETE FROM tools_password WHERE id = 1")
+            connection.execute(
+                """
+                INSERT INTO tools_password (id, salt, password_hash)
+                VALUES (1, ?, ?)
+                """,
+                (salt, password_hash),
+            )
+
+    def verify_tools_password(self, password: str) -> bool:
+        with self.connect() as connection:
+            record = connection.execute(
+                "SELECT salt, password_hash FROM tools_password WHERE id = 1"
+            ).fetchone()
+        if record is None:
+            return False
+        candidate = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            bytes(record["salt"]),
+            TOOLS_PASSWORD_ITERATIONS,
+        )
+        return hmac.compare_digest(candidate, bytes(record["password_hash"]))
 
     @staticmethod
     def _log(
@@ -1101,6 +1218,244 @@ class Database:
             return imported
         finally:
             source.close()
+
+    def import_match_csv(self, source_path: str | Path) -> dict[str, int]:
+        source_file = Path(source_path)
+        if not source_file.is_file():
+            raise FileNotFoundError(source_file)
+
+        match_header = (
+            "match code",
+            "date",
+            "comment",
+            "teams",
+            "result",
+            "winner",
+        )
+        entry_header = (
+            "entry date",
+            "user",
+            "type",
+            "book",
+            "patti",
+            "rate",
+            "amount",
+            "mode",
+            "team",
+            "session",
+            "runs",
+            "yes/no",
+            "support",
+            "ch",
+        )
+        with source_file.open("r", newline="", encoding="utf-8-sig") as file:
+            rows = list(csv.reader(file))
+
+        def normalized(row: Sequence[str]) -> tuple[str, ...]:
+            return tuple(value.strip().casefold() for value in row)
+
+        if not rows or normalized(rows[0]) != match_header or len(rows) < 2:
+            raise ValueError("The selected file is not a supported match CSV.")
+        if len(rows[1]) != len(match_header):
+            raise ValueError("The match details row is incomplete.")
+
+        entry_header_index = next(
+            (
+                index
+                for index, row in enumerate(rows[2:], start=2)
+                if normalized(row) == entry_header
+            ),
+            None,
+        )
+        if entry_header_index is None:
+            raise ValueError("The CSV is missing its entry details header.")
+
+        try:
+            code = int(rows[1][0])
+            match_date = date.fromisoformat(rows[1][1].strip()).isoformat()
+        except (ValueError, IndexError) as error:
+            raise ValueError("The match code or date in the CSV is invalid.") from error
+        comment = rows[1][2].strip()
+        teams_text = rows[1][3].strip()
+        result = rows[1][4].strip()
+        winner = rows[1][5].strip()
+        teams = [team.strip() for team in teams_text.split(",") if team.strip()]
+        if code <= 0 or not comment or len(teams) < 2:
+            raise ValueError("The CSV must include a valid code, comment, and teams.")
+        if result not in {"Declared", "Undeclared"}:
+            raise ValueError("The match result in the CSV is invalid.")
+        if result == "Declared" and winner not in teams:
+            raise ValueError("The declared winner is not one of the match teams.")
+        if result == "Undeclared":
+            winner = ""
+
+        entries: list[dict[str, Any]] = []
+        imported_user_names: set[str] = set()
+        entry_types = {"match": "Match", "session": "Session", "meter": "Meter"}
+        team_names = {team.casefold() for team in teams}
+        for line_number, row in enumerate(
+            rows[entry_header_index + 1 :], start=entry_header_index + 2
+        ):
+            if not any(value.strip() for value in row):
+                continue
+            if len(row) != len(entry_header):
+                raise ValueError(
+                    f"Entry row {line_number} does not have the expected columns."
+                )
+            try:
+                entry_date = date.fromisoformat(row[0].strip()).isoformat()
+                book_no = int(row[3])
+                rate = float(row[5])
+                amount = float(row[6])
+                charge = float(row[13] or "0")
+            except ValueError as error:
+                raise ValueError(
+                    f"Entry row {line_number} contains an invalid date or number."
+                ) from error
+            if book_no < 1:
+                raise ValueError(f"Entry row {line_number} has an invalid book number.")
+            if (
+                not math.isfinite(rate)
+                or not math.isfinite(amount)
+                or not math.isfinite(charge)
+                or rate <= 0
+                or amount <= 0
+                or charge < 0
+            ):
+                raise ValueError(
+                    f"Entry row {line_number} has an invalid rate, amount, or CH."
+                )
+            entry_type = entry_types.get(row[2].strip().casefold())
+            if entry_type is None:
+                raise ValueError(f"Entry row {line_number} has an invalid type.")
+            user_name = row[1].strip()
+            team = row[8].strip()
+            session = row[9].strip()
+            yes_no = row[11].strip()
+            if not user_name:
+                raise ValueError(f"Entry row {line_number} has no user name.")
+            if entry_type == "Match" and team.casefold() not in team_names:
+                raise ValueError(
+                    f"Entry row {line_number} has a team not listed in the match."
+                )
+            if entry_type == "Session" and not session:
+                raise ValueError(
+                    f"Entry row {line_number} has no session name."
+                )
+            if yes_no not in {"", "Yes", "No"}:
+                raise ValueError(f"Entry row {line_number} has an invalid Yes/No value.")
+            imported_user_names.add(user_name.casefold())
+            entries.append(
+                {
+                    "entry_date": entry_date,
+                    "user_name": user_name,
+                    "entry_type": entry_type,
+                    "book_no": book_no,
+                    "patti_number": row[4].strip(),
+                    "rate": rate,
+                    "amount": amount,
+                    "mode": row[7].strip(),
+                    "team": team,
+                    "session": session,
+                    "runs": row[10].strip(),
+                    "yes_no": yes_no,
+                    "support": row[12].strip(),
+                    "charge": charge,
+                }
+            )
+
+        users_by_name: dict[str, list[int]] = {}
+        for user in self.list_users():
+            users_by_name.setdefault(
+                str(user["name"]).strip().casefold(), []
+            ).append(int(user["id"]))
+        missing_users = sorted(
+            name for name in imported_user_names if name not in users_by_name
+        )
+        if missing_users:
+            raise ValueError(
+                "Create these users before importing the match: "
+                + ", ".join(missing_users)
+            )
+        ambiguous_users = sorted(
+            name
+            for name in imported_user_names
+            if len(users_by_name.get(name, [])) > 1
+        )
+        if ambiguous_users:
+            raise ValueError(
+                "The CSV user name is ambiguous in this database: "
+                + ", ".join(ambiguous_users)
+            )
+
+        with self.connect() as connection:
+            if connection.execute(
+                "SELECT 1 FROM matches WHERE code = ?", (code,)
+            ).fetchone():
+                raise ValueError(
+                    f"Match code {code} already exists; the existing match was not changed."
+                )
+            cursor = connection.execute(
+                """
+                INSERT INTO matches (code, match_date, comment, teams, result, winner)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (code, match_date, comment, teams_text, result, winner),
+            )
+            match_id = int(cursor.lastrowid)
+            self._log(
+                connection,
+                "match",
+                match_id,
+                "created",
+                {
+                    "code": code,
+                    "date": match_date,
+                    "comment": comment,
+                    "teams": teams_text,
+                    "source": source_file.name,
+                },
+            )
+            book_numbers = {1, *(int(entry["book_no"]) for entry in entries)}
+            for book_no in book_numbers:
+                connection.execute(
+                    "INSERT OR IGNORE INTO books (match_id, book_no) VALUES (?, ?)",
+                    (match_id, book_no),
+                )
+            entry_columns = ", ".join(ENTRY_FIELDS)
+            placeholders = ", ".join("?" for _ in ENTRY_FIELDS)
+            for entry in entries:
+                user_id = users_by_name[str(entry["user_name"]).casefold()][0]
+                values = {
+                    "match_id": match_id,
+                    "book_no": entry["book_no"],
+                    "user_id": user_id,
+                    "entry_date": entry["entry_date"],
+                    "entry_type": entry["entry_type"],
+                    "patti_number": entry["patti_number"],
+                    "rate": entry["rate"],
+                    "amount": entry["amount"],
+                    "mode": entry["mode"],
+                    "team": entry["team"],
+                    "session": entry["session"],
+                    "runs": entry["runs"],
+                    "yes_no": entry["yes_no"],
+                    "support": entry["support"],
+                    "charge": entry["charge"],
+                }
+                cursor = connection.execute(
+                    f"INSERT INTO entries ({entry_columns}) VALUES ({placeholders})",
+                    [values[field] for field in ENTRY_FIELDS],
+                )
+                entry_id = int(cursor.lastrowid)
+                self._log(connection, "entry", entry_id, "created", values)
+                if entry["session"]:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO entry_sessions (match_id, name) VALUES (?, ?)",
+                        (match_id, entry["session"]),
+                    )
+
+        return {"matches": 1, "users": 0, "entries": len(entries)}
 
     def clear_application_data(self) -> None:
         with self.connect() as connection:

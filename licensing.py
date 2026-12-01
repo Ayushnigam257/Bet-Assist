@@ -36,6 +36,12 @@ class LicenseError(Exception):
     pass
 
 
+class ActivationExpiredError(LicenseError):
+    def __init__(self, plan: str) -> None:
+        super().__init__("This activation has expired.")
+        self.plan = plan
+
+
 def normalize_machine_id(value: str) -> str:
     return value.strip().strip("{}").casefold()
 
@@ -84,6 +90,12 @@ def validate_activation_passwords(admin_password: str, plan_password: str) -> st
     raise LicenseError("Enter a valid Demo or License password.")
 
 
+def validate_license_password(password: str) -> None:
+    verifier = _password_verifier(password)
+    if not hmac.compare_digest(verifier, PASSWORD_HASHES["license"]):
+        raise LicenseError("Enter the valid License password.")
+
+
 def parse_utc(value: str) -> datetime:
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
@@ -120,6 +132,7 @@ def validate_activation_record(
     record: dict[str, Any],
     machine_id: str,
     now: datetime | None = None,
+    allow_expired: bool = False,
 ) -> dict[str, Any]:
     if record.get("version") != 2:
         raise LicenseError("The activation record has an unsupported version.")
@@ -128,7 +141,8 @@ def validate_activation_record(
     plan = record.get("plan")
     if plan not in {"demo", "license"}:
         raise LicenseError("The activation plan is invalid.")
-    if record.get("demo_used") is not (plan == "demo"):
+    demo_used = record.get("demo_used")
+    if not isinstance(demo_used, bool) or (plan == "demo" and not demo_used):
         raise LicenseError("The activation record is invalid.")
     try:
         activated_at = parse_utc(str(record["activated_at"]))
@@ -141,8 +155,8 @@ def validate_activation_record(
     current_time = now or datetime.now(timezone.utc)
     if current_time.tzinfo is None:
         raise ValueError("Current time must include a timezone.")
-    if current_time.astimezone(timezone.utc) >= expires_at:
-        raise LicenseError("This activation has expired; renewal is unavailable.")
+    if not allow_expired and current_time.astimezone(timezone.utc) >= expires_at:
+        raise ActivationExpiredError(plan)
     return record
 
 
@@ -288,6 +302,11 @@ def activate_from_file(
     )
     if path.exists():
         return record
+    _write_activation_record(path, record)
+    return record
+
+
+def _write_activation_record(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     encrypted = protect_data(
         json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8"),
@@ -306,7 +325,42 @@ def activate_from_file(
         except OSError:
             pass
         raise
-    return record
+
+
+def upgrade_expired_demo(
+    license_password: str,
+    state_path: str | Path | None = None,
+    machine_id: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    path = Path(state_path) if state_path is not None else activation_state_path()
+    machine = machine_id or read_machine_id()
+    record = _read_stored_record(path)
+    if record is None:
+        raise LicenseError("No activation was found.")
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        raise ValueError("Current time must include a timezone.")
+    validate_activation_record(
+        record, machine, now=current_time, allow_expired=True
+    )
+    if record["plan"] != "demo":
+        raise LicenseError("Only an expired Demo activation can be upgraded.")
+    if current_time.astimezone(timezone.utc) < parse_utc(record["expires_at"]):
+        raise LicenseError("The Demo activation has not expired yet.")
+    validate_license_password(license_password)
+
+    activated_at = current_time.astimezone(timezone.utc)
+    upgraded_record = {
+        "version": 2,
+        "machine_id": record["machine_id"],
+        "plan": "license",
+        "demo_used": True,
+        "activated_at": activated_at.isoformat(),
+        "expires_at": (activated_at + LICENSE_DURATION).isoformat(),
+    }
+    _write_activation_record(path, upgraded_record)
+    return upgraded_record
 
 
 def load_activation(

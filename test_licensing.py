@@ -13,6 +13,7 @@ from licensing import (
     activate_from_file,
     create_activation_record,
     format_time_left,
+    upgrade_expired_demo,
     validate_activation_passwords,
     validate_activation_record,
 )
@@ -166,6 +167,60 @@ class LicensingTests(unittest.TestCase):
                         state,
                         self.machine_id,
                         now=self.start + timedelta(hours=2),
+                    )
+
+    def test_expired_demo_can_be_upgraded_once_with_license_password(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state = Path(temp_dir) / "activation.dat"
+            expired_at = self.start + DEMO_DURATION
+            demo = self.create_record("demo")
+            state.write_text(json.dumps(demo), encoding="utf-8")
+            protect = mock.patch(
+                "licensing.protect_data", side_effect=lambda data, **_kwargs: data
+            )
+            unprotect = mock.patch(
+                "licensing.unprotect_data", side_effect=lambda data: data
+            )
+
+            with protect, unprotect:
+                with self.assertRaisesRegex(LicenseError, "not expired"):
+                    upgrade_expired_demo(
+                        self.passwords["license"],
+                        state,
+                        self.machine_id,
+                        now=expired_at - timedelta(seconds=1),
+                    )
+                with self.assertRaisesRegex(LicenseError, "valid License password"):
+                    upgrade_expired_demo(
+                        "wrong",
+                        state,
+                        self.machine_id,
+                        now=expired_at,
+                    )
+
+                upgraded = upgrade_expired_demo(
+                    self.passwords["license"],
+                    state,
+                    self.machine_id,
+                    now=expired_at,
+                )
+                self.assertEqual(upgraded["plan"], "license")
+                self.assertTrue(upgraded["demo_used"])
+                self.assertEqual(
+                    datetime.fromisoformat(str(upgraded["expires_at"]))
+                    - expired_at,
+                    LICENSE_DURATION,
+                )
+                validate_activation_record(
+                    upgraded, self.machine_id, now=expired_at
+                )
+
+                with self.assertRaisesRegex(LicenseError, "Only an expired Demo"):
+                    upgrade_expired_demo(
+                        self.passwords["license"],
+                        state,
+                        self.machine_id,
+                        now=expired_at + timedelta(seconds=1),
                     )
 
 

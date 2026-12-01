@@ -1,9 +1,10 @@
+import csv
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
-from database import Database, USER_FIELDS
+from database import Database, USER_FIELDS, calculate_entry_totals
 
 
 class DatabaseTests(unittest.TestCase):
@@ -33,6 +34,158 @@ class DatabaseTests(unittest.TestCase):
         values.update(name=name, state_ref=state_ref)
         self.database.save_user(None, values)
         return int(self.database.list_users()[-1]["id"])
+
+    def test_tools_password_is_hashed_and_survives_blank_data(self) -> None:
+        password = "Tools-passphrase-2026"
+        self.assertFalse(self.database.has_tools_password())
+
+        self.database.set_tools_password(password)
+
+        self.assertTrue(self.database.has_tools_password())
+        self.assertTrue(self.database.verify_tools_password(password))
+        self.assertFalse(self.database.verify_tools_password("wrong-password"))
+        with self.database.connect() as connection:
+            stored_hash = bytes(
+                connection.execute(
+                    "SELECT password_hash FROM tools_password WHERE id = 1"
+                ).fetchone()["password_hash"]
+            )
+        self.assertNotEqual(stored_hash, password.encode("utf-8"))
+        with self.assertRaisesRegex(ValueError, "at least 8 characters"):
+            self.database.set_tools_password("short")
+
+        self.database.clear_application_data()
+
+        self.assertTrue(self.database.verify_tools_password(password))
+
+    def test_import_match_csv_restores_match_entries_books_and_sessions(self) -> None:
+        user_id = self.create_user("Alice")
+        source_path = Path(self.temp_dir.name) / "match.csv"
+        with source_path.open("w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.writer(file)
+            writer.writerow(
+                ["Match Code", "Date", "Comment", "Teams", "Result", "Winner"]
+            )
+            writer.writerow(
+                [101, "2026-11-14", "Final, round one", "Falcons, Hawks", "Declared", "Falcons"]
+            )
+            writer.writerow([])
+            writer.writerow(
+                [
+                    "Entry Date", "User", "Type", "Book", "Patti", "Rate", "Amount",
+                    "Mode", "Team", "Session", "Runs", "Yes/No", "Support", "CH",
+                ]
+            )
+            writer.writerow(
+                [
+                    "2026-11-14", "Alice", "Match", 2, "123", 2.5, 100,
+                    "K", "Falcons", "", "", "", "Imported", 2,
+                ]
+            )
+            writer.writerow(
+                [
+                    "2026-11-14", "Alice", "Session", 1, "", 3, 25,
+                    "L", "", "Evening", "7", "Yes", "", 1,
+                ]
+            )
+
+        imported = self.database.import_match_csv(source_path)
+
+        self.assertEqual(imported, {"matches": 1, "users": 0, "entries": 2})
+        match = self.database.list_matches()[0]
+        self.assertEqual(match["comment"], "Final, round one")
+        self.assertEqual((match["result"], match["winner"]), ("Declared", "Falcons"))
+        entries = self.database.list_entries(match_id=int(match["id"]))
+        self.assertEqual(len(entries), 2)
+        by_type = {row["entry_type"]: row for row in entries}
+        self.assertEqual(by_type["Match"]["user_id"], user_id)
+        self.assertEqual(by_type["Match"]["book_no"], 2)
+        self.assertEqual(by_type["Match"]["amount"], 100)
+        self.assertEqual(by_type["Session"]["session"], "Evening")
+        self.assertEqual(by_type["Session"]["runs"], "7")
+        self.assertEqual(
+            [row["book_no"] for row in self.database.list_books(int(match["id"]))],
+            [1, 2],
+        )
+        self.assertEqual(
+            self.database.list_entry_sessions(int(match["id"])), ["Evening"]
+        )
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.database.import_match_csv(source_path)
+        self.assertEqual(len(self.database.list_entries(match_id=int(match["id"]))), 2)
+
+    def test_import_match_csv_rejects_missing_users_without_partial_import(self) -> None:
+        source_path = Path(self.temp_dir.name) / "match.csv"
+        with source_path.open("w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.writer(file)
+            writer.writerow(
+                ["Match Code", "Date", "Comment", "Teams", "Result", "Winner"]
+            )
+            writer.writerow(
+                [101, "2026-11-14", "Match", "Falcons, Hawks", "Undeclared", ""]
+            )
+            writer.writerow([])
+            writer.writerow(
+                [
+                    "Entry Date", "User", "Type", "Book", "Patti", "Rate", "Amount",
+                    "Mode", "Team", "Session", "Runs", "Yes/No", "Support", "CH",
+                ]
+            )
+            writer.writerow(
+                [
+                    "2026-11-14", "Missing user", "Match", 1, "", 2, 100,
+                    "A", "Falcons", "", "", "", "", 0,
+                ]
+            )
+
+        with self.assertRaisesRegex(ValueError, "Create these users"):
+            self.database.import_match_csv(source_path)
+
+        self.assertEqual(self.database.list_matches(), [])
+        self.assertEqual(self.database.list_entries(), [])
+
+    def test_entry_totals_sum_match_amounts_by_team_and_user(self) -> None:
+        self.database.save_match(None, 101, "2026-11-14", "Match one", "Falcons, Hawks")
+        match_id = int(self.database.list_matches()[0]["id"])
+        alice_id = self.create_user("Alice")
+        bob_id = self.create_user("Bob")
+
+        for user_id, entry_type, team, amount, charge in (
+            (alice_id, "Match", "falcons", 100, 2),
+            (alice_id, "Match", "Hawks", 25, 1),
+            (bob_id, "Match", "Falcons", 50, 3),
+            (alice_id, "Session", "Falcons", 40, 4),
+        ):
+            self.database.save_entry(
+                None,
+                {
+                    "match_id": match_id,
+                    "user_id": user_id,
+                    "entry_date": "2026-11-14",
+                    "entry_type": entry_type,
+                    "rate": 2,
+                    "amount": amount,
+                    "mode": "K",
+                    "team": team,
+                    "session": "Evening" if entry_type == "Session" else "",
+                    "charge": charge,
+                },
+            )
+
+        entries = self.database.list_entries(match_id=match_id, book_no=1)
+        totals = calculate_entry_totals(entries, "Falcons", "Hawks")
+
+        self.assertEqual((totals.team_a, totals.team_b), (150, 25))
+        self.assertEqual((totals.gross_amount, totals.total_charge), (215, 10))
+        self.assertEqual(totals.users[alice_id].team_a, 100)
+        self.assertEqual(totals.users[alice_id].team_b, 25)
+        self.assertEqual(totals.users[alice_id].charge, 7)
+        self.assertEqual(totals.users[bob_id].team_a, 50)
+        self.assertEqual(totals.users[bob_id].team_b, 0)
+        self.assertEqual(
+            [totals.entry_amounts[int(row["id"])] for row in entries],
+            [(0, 0), (50, 0), (0, 25), (100, 0)],
+        )
 
     def test_state_refs_are_reusable_and_separate_from_user_values(self) -> None:
         self.create_user("North user", "North")

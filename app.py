@@ -12,13 +12,15 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any
 import webbrowser
 
-from database import Database, USER_FIELDS
+from database import Database, USER_FIELDS, calculate_entry_totals
 from licensing import (
+    ActivationExpiredError,
     LicenseError,
     format_time_left,
     load_activation,
     parse_utc,
     read_machine_id,
+    upgrade_expired_demo,
     validate_activation_record,
 )
 
@@ -96,6 +98,25 @@ th {{ background: #e5e5e5; }}
         raise RuntimeError(f"Could not open the print preview: {path}")
 
 
+def prompt_for_license_upgrade(parent: tk.Misc) -> dict[str, Any] | None:
+    while True:
+        password = simpledialog.askstring(
+            "Demo expired",
+            "Your Demo has expired. Enter the License password to continue for one year.",
+            show="*",
+            parent=parent,
+        )
+        if password is None:
+            return None
+        try:
+            return upgrade_expired_demo(password)
+        except LicenseError as error:
+            messagebox.showerror("License activation", str(error), parent=parent)
+        except OSError as error:
+            messagebox.showerror("License activation", str(error), parent=parent)
+            return None
+
+
 class BettingAssistant(tk.Tk):
     def __init__(self, license_record: dict[str, Any]) -> None:
         super().__init__()
@@ -169,6 +190,7 @@ class BettingAssistant(tk.Tk):
 
         self.match_rows: list[sqlite3.Row] = []
         self.user_rows: list[sqlite3.Row] = []
+        self.entry_popup: tk.Toplevel | None = None
         self.license_record = license_record
         self.license_status_var = tk.StringVar()
         self.content = tk.Frame(self, bg=COLORS["background"])
@@ -203,14 +225,14 @@ class BettingAssistant(tk.Tk):
         add_page_menu(
             "Entry",
             (
-                ("Entry Panel", "Entries"),
+                ("Team Entry", "Matches"),
                 ("User Entry", "Users"),
                 ("State/Ref", "State/Ref"),
             ),
         )
         add_page_menu(
             "Match",
-            (("Team Entry", "Matches"), ("Match List", "Matches")),
+            (("Match List", "Matches"),),
         )
         result_menu = tk.Menu(menu, tearoff=False)
         result_menu.add_command(
@@ -249,10 +271,6 @@ class BettingAssistant(tk.Tk):
             label="Settling Report",
             command=self.open_settling_report,
         )
-        settling_menu.add_command(
-            label="Commission Report",
-            command=self.open_commission_report,
-        )
         settling_menu.add_separator()
         settling_menu.add_command(
             label="Settlement Report",
@@ -268,7 +286,8 @@ class BettingAssistant(tk.Tk):
             label="Dashboard", command=lambda: self.show_page("Dashboard")
         )
         settings_menu.add_command(
-            label="User References", command=lambda: self.show_page("Users")
+            label="Commission Report",
+            command=self.open_commission_report,
         )
         menu.add_cascade(label="Settings", menu=settings_menu)
         tools_menu = tk.Menu(menu, tearoff=False)
@@ -291,8 +310,8 @@ class BettingAssistant(tk.Tk):
             command=self.import_old_data,
         )
         tools_menu.add_command(
-            label="Export Match",
-            command=self.export_match,
+            label="Import Match",
+            command=self.import_match,
         )
         tools_menu.add_command(
             label="Unregister",
@@ -314,6 +333,17 @@ class BettingAssistant(tk.Tk):
             validate_activation_record(
                 self.license_record, read_machine_id()
             )
+        except ActivationExpiredError as error:
+            if error.plan == "demo":
+                upgraded_record = prompt_for_license_upgrade(self)
+                if upgraded_record is not None:
+                    self.license_record = upgraded_record
+                    self.refresh_license_status()
+                    return
+            else:
+                messagebox.showerror("Activation expired", str(error), parent=self)
+            self.destroy()
+            return
         except LicenseError as error:
             messagebox.showerror("Activation expired", str(error), parent=self)
             self.destroy()
@@ -332,6 +362,8 @@ class BettingAssistant(tk.Tk):
         )
 
     def refresh_current_page(self) -> None:
+        if not self.require_tools_password():
+            return
         page = getattr(self, "current_page", "Entries")
         if not messagebox.askyesno(
             "Refresh",
@@ -342,6 +374,8 @@ class BettingAssistant(tk.Tk):
         self.show_page(page)
 
     def open_add_tool(self) -> None:
+        if not self.require_tools_password():
+            return
         window = self.report_window("Add", "320x210")
         ttk.Label(window, text="Choose what you want to add.").pack(
             padx=12, pady=(16, 8)
@@ -365,7 +399,65 @@ class BettingAssistant(tk.Tk):
             ).pack(side="left", padx=4)
         ttk.Button(window, text="Cancel", command=window.destroy).pack(pady=6)
 
+    def require_tools_password(self) -> bool:
+        try:
+            if not DB.has_tools_password():
+                password = simpledialog.askstring(
+                    "Set Tools Password",
+                    "Create a Tools password (at least 8 characters):",
+                    show="*",
+                    parent=self,
+                )
+                if password is None:
+                    return False
+                confirmation = simpledialog.askstring(
+                    "Set Tools Password",
+                    "Confirm the Tools password:",
+                    show="*",
+                    parent=self,
+                )
+                if confirmation is None:
+                    return False
+                if password != confirmation:
+                    messagebox.showerror(
+                        "Passwords do not match",
+                        "The Tools password was not saved. Try again.",
+                        parent=self,
+                    )
+                    return False
+                DB.set_tools_password(password)
+                messagebox.showinfo(
+                    "Tools password set",
+                    "This password will protect the selected Tools actions.",
+                    parent=self,
+                )
+                return True
+
+            password = simpledialog.askstring(
+                "Tools Password",
+                "Enter the Tools password:",
+                show="*",
+                parent=self,
+            )
+            if password is None:
+                return False
+            if not DB.verify_tools_password(password):
+                messagebox.showerror(
+                    "Incorrect password",
+                    "The Tools password is incorrect.",
+                    parent=self,
+                )
+                return False
+            return True
+        except (sqlite3.Error, ValueError) as error:
+            messagebox.showerror(
+                "Tools password error", str(error), parent=self
+            )
+            return False
+
     def blank_application_data(self) -> None:
+        if not self.require_tools_password():
+            return
         if not messagebox.askyesno(
             "Blank Data",
             "This will remove all matches, users, entries, settlement records, "
@@ -398,6 +490,8 @@ class BettingAssistant(tk.Tk):
         )
 
     def import_old_data(self) -> None:
+        if not self.require_tools_password():
+            return
         source_path = filedialog.askopenfilename(
             parent=self,
             title="Import old Betting Assistant data",
@@ -423,120 +517,27 @@ class BettingAssistant(tk.Tk):
         )
         self.show_page(getattr(self, "current_page", "Entries"))
 
-    def export_match(self) -> None:
+    def import_match(self) -> None:
+        source_path = filedialog.askopenfilename(
+            parent=self,
+            title="Import Match",
+            filetypes=(("Bet-Assist match CSV", "*.csv"), ("All files", "*.*")),
+        )
+        if not source_path:
+            return
         try:
-            matches = DB.list_matches()
-        except sqlite3.Error as error:
-            messagebox.showerror("Could not load matches", str(error), parent=self)
+            imported = DB.import_match_csv(source_path)
+        except (csv.Error, FileNotFoundError, OSError, sqlite3.Error, ValueError) as error:
+            messagebox.showerror("Match import failed", str(error), parent=self)
             return
-        if not matches:
-            messagebox.showinfo("No matches", "There are no matches to export.", parent=self)
-            return
-        window = self.report_window("Export Match", "420x150")
-        match_var = tk.StringVar(value=self.match_label(matches[0]))
-        ttk.Label(window, text="Match").pack(anchor="w", padx=12, pady=(12, 4))
-        match_combo = ttk.Combobox(
-            window,
-            textvariable=match_var,
-            values=[self.match_label(row) for row in matches],
-            state="readonly",
-            width=44,
+        messagebox.showinfo(
+            "Match import complete",
+            f'Matches: {imported["matches"]}\n'
+            f'Entries: {imported["entries"]}\n'
+            "Users: 0 (existing users were matched by name).",
+            parent=self,
         )
-        match_combo.pack(fill="x", padx=12)
-        actions = tk.Frame(window, bg=COLORS["background"])
-        actions.pack(pady=12)
-
-        def save_export() -> None:
-            match = next(
-                (row for row in matches if self.match_label(row) == match_var.get()),
-                None,
-            )
-            if match is None:
-                messagebox.showerror(
-                    "Select a match", "Choose a match to export.", parent=window
-                )
-                return
-            path = filedialog.asksaveasfilename(
-                parent=window,
-                title="Export Match",
-                defaultextension=".csv",
-                initialfile=f'match_{match["code"]}.csv',
-                filetypes=(("CSV files", "*.csv"),),
-            )
-            if not path:
-                return
-            try:
-                entries = DB.list_entries(match_id=int(match["id"]))
-                with open(path, "w", newline="", encoding="utf-8-sig") as file:
-                    writer = csv.writer(file)
-                    writer.writerow(
-                        ["Match Code", "Date", "Comment", "Teams", "Result", "Winner"]
-                    )
-                    writer.writerow(
-                        [
-                            match["code"],
-                            match["match_date"],
-                            match["comment"],
-                            match["teams"],
-                            match["result"],
-                            match["winner"],
-                        ]
-                    )
-                    writer.writerow([])
-                    writer.writerow(
-                        [
-                            "Entry Date",
-                            "User",
-                            "Type",
-                            "Book",
-                            "Patti",
-                            "Rate",
-                            "Amount",
-                            "Mode",
-                            "Team",
-                            "Session",
-                            "Runs",
-                            "Yes/No",
-                            "Support",
-                            "CH",
-                        ]
-                    )
-                    for entry in entries:
-                        writer.writerow(
-                            [
-                                entry["entry_date"],
-                                entry["user_name"],
-                                entry["entry_type"],
-                                entry["book_no"],
-                                entry["patti_number"],
-                                entry["rate"],
-                                entry["amount"],
-                                entry["mode"],
-                                entry["team"],
-                                entry["session"],
-                                entry["runs"],
-                                entry["yes_no"],
-                                entry["support"],
-                                entry["charge"],
-                            ]
-                        )
-            except (OSError, sqlite3.Error) as error:
-                messagebox.showerror("Export failed", str(error), parent=window)
-                return
-            messagebox.showinfo(
-                "Export complete", f"Saved match data to:\n{path}", parent=window
-            )
-            window.destroy()
-
-        ttk.Button(
-            actions,
-            text="Export",
-            style="Accent.TButton",
-            command=save_export,
-        ).pack(side="left", padx=4)
-        ttk.Button(actions, text="Close", command=window.destroy).pack(
-            side="left", padx=4
-        )
+        self.show_page(getattr(self, "current_page", "Entries"))
 
     def unregister_application(self) -> None:
         messagebox.showinfo(
@@ -1357,9 +1358,16 @@ class BettingAssistant(tk.Tk):
         parent.grid_columnconfigure(0, weight=1)
         return tree
 
-    def show_logs(self, entity: str, entity_id: int | None = None) -> None:
+    def show_logs(
+        self,
+        entity: str,
+        entity_id: int | None = None,
+        parent: tk.Misc | None = None,
+    ) -> None:
         logs = DB.list_logs(entity, entity_id)
-        window = tk.Toplevel(self)
+        window = tk.Toplevel(parent if parent is not None else self)
+        if parent is not None:
+            window.transient(parent)
         window.title(f"{entity.title()} Log")
         window.geometry("800x420")
         window.configure(bg=COLORS["background"])
@@ -1841,6 +1849,14 @@ class BettingAssistant(tk.Tk):
                 if row is not None:
                     load_match(row)
 
+        def open_entry_panel_for_row(event: tk.Event) -> str | None:
+            item = popup_tree.identify_row(event.y)
+            if not item:
+                return None
+            popup_tree.selection_set(item)
+            self.open_entry_panel_popup(int(item), window)
+            return "break"
+
         def save_popup_match(match_id: int | None) -> bool:
             try:
                 code = int(code_var.get().strip())
@@ -1931,6 +1947,7 @@ class BettingAssistant(tk.Tk):
             clear_form()
 
         popup_tree.bind("<<TreeviewSelect>>", on_popup_select)
+        popup_tree.bind("<Double-Button-1>", open_entry_panel_for_row)
 
         actions = tk.Frame(window, bg=COLORS["background"])
         actions.pack(fill="x", padx=8, pady=(3, 8))
@@ -1962,6 +1979,496 @@ class BettingAssistant(tk.Tk):
         ).pack(side="left", padx=2)
 
         refresh_popup(int(initial_row["id"]))
+
+    def open_entry_panel_popup(self, match_id: int, parent: tk.Toplevel) -> None:
+        if not any(int(row["id"]) == match_id for row in self.match_rows):
+            return
+        window = tk.Toplevel(parent)
+        window.title("Betting Assistant Plus")
+        window.geometry("916x500")
+        window.resizable(False, False)
+        window.configure(bg=COLORS["background"])
+        window.transient(parent)
+        self.entry_popup = window
+        window.protocol("WM_DELETE_WINDOW", lambda: self.close_entry_panel_popup(window))
+        self.build_entry_panel_popup(window, match_id)
+        window.grab_set()
+
+    def close_entry_panel_popup(self, window: tk.Toplevel) -> None:
+        if self.entry_popup is window:
+            self.entry_popup = None
+            self.entry_popup_mode = False
+        window.destroy()
+
+    def build_entry_panel_popup(
+        self, window: tk.Toplevel, initial_match_id: int
+    ) -> None:
+        self.entry_popup_mode = True
+        self.entry_id = None
+        self.match_rows = DB.list_matches()
+        self.user_rows = DB.list_users()
+        panel = tk.Frame(window, bg="#d4d0c8", bd=2, relief="sunken")
+        panel.pack(fill="both", expand=True, padx=4, pady=4)
+        title_bar = tk.Frame(panel, bg="#d6e5f5", bd=1, relief="raised", height=20)
+        title_bar.pack(fill="x")
+        title_bar.pack_propagate(False)
+        tk.Label(
+            title_bar,
+            text="★ Entry Panel",
+            bg="#d6e5f5",
+            fg="#263d57",
+            font=("Tahoma", 8, "bold"),
+        ).pack(side="left", padx=4)
+        tk.Button(
+            title_bar,
+            text="X",
+            command=lambda: self.close_entry_panel_popup(window),
+            bg="#d4d0c8",
+            relief="raised",
+            bd=1,
+            padx=3,
+            pady=0,
+            font=("Tahoma", 8),
+        ).pack(side="right", padx=2, pady=1)
+        body = tk.Frame(panel, bg="#d4d0c8")
+        body.pack(fill="both", expand=True)
+
+        def place_label(
+            text: str, x: int, y: int, width: int = 60, anchor: str = "w"
+        ) -> tk.Label:
+            label = tk.Label(
+                body,
+                text=text,
+                anchor=anchor,
+                bg="#d4d0c8",
+                fg="#000000",
+                font=("Tahoma", 8),
+            )
+            label.place(x=x, y=y, width=width, height=18)
+            return label
+
+        def place_entry(
+            variable: tk.StringVar, x: int, y: int, width: int
+        ) -> ttk.Entry:
+            entry = ttk.Entry(body, textvariable=variable)
+            entry.place(x=x, y=y, width=width, height=21)
+            return entry
+
+        def place_combo(
+            variable: tk.StringVar,
+            values: tuple[str, ...] | list[str],
+            x: int,
+            y: int,
+            width: int,
+        ) -> ttk.Combobox:
+            combo = ttk.Combobox(
+                body,
+                textvariable=variable,
+                values=values,
+                state="readonly",
+            )
+            combo.place(x=x, y=y, width=width, height=21)
+            return combo
+
+        def place_button(
+            text: str,
+            command: Any,
+            x: int,
+            y: int,
+            width: int,
+            height: int = 21,
+        ) -> tk.Button:
+            button = tk.Button(
+                body,
+                text=text,
+                command=command,
+                bg="#d4d0c8",
+                fg="#000000",
+                activebackground="#e6e3dd",
+                relief="raised",
+                bd=2,
+                padx=2,
+                pady=0,
+                highlightthickness=0,
+                font=("Tahoma", 8),
+            )
+            button.place(x=x, y=y, width=width, height=height)
+            return button
+
+        self.entry_popup_a_total_var = tk.StringVar(value="0")
+        self.entry_popup_b_total_var = tk.StringVar(value="0")
+        for label, variable, y in (
+            ("A", self.entry_popup_a_total_var, 7),
+            ("B", self.entry_popup_b_total_var, 28),
+        ):
+            place_label(label, 10, y, 34)
+            tk.Label(
+                body,
+                textvariable=variable,
+                anchor="e",
+                bg="#f0f0f0",
+                fg="#0000ff",
+                relief="sunken",
+                bd=1,
+                font=("Tahoma", 9, "bold"),
+            ).place(x=44, y=y, width=83, height=19)
+            tk.Label(
+                body,
+                text="☺",
+                bg="#ffff00",
+                fg="#000000",
+                relief="raised",
+                bd=1,
+                font=("Tahoma", 9, "bold"),
+            ).place(x=130, y=y, width=18, height=19)
+
+        avg_k = tk.StringVar(value="0.0000")
+        avg_l = tk.StringVar(value="0.0000")
+        place_label("Avg K:", 300, 6, 42)
+        place_entry(avg_k, 340, 5, 65).configure(state="readonly")
+        place_label("Avg L:", 300, 28, 42)
+        place_entry(avg_l, 340, 27, 52).configure(state="readonly")
+        place_label("Book No.", 410, 6, 43)
+        self.entry_book_var = tk.StringVar(value="1")
+        self.entry_book_combo = place_combo(
+            self.entry_book_var, ("1",), 452, 5, 42
+        )
+        self.entry_book_combo.bind("<<ComboboxSelected>>", self.on_book_changed)
+        place_button("Runs", self.prepare_runs_entry, 398, 29, 48)
+        place_button("Fancy", self.prepare_fancy_entry, 446, 29, 48)
+        place_button("+/-", self.toggle_entry_back_lay, 398, 52, 48)
+        place_button("View", self.view_current_entries, 446, 52, 48)
+
+        place_label("Date", 8, 72, 32)
+        self.entry_vars = {
+            key: tk.StringVar()
+            for key in (
+                "date",
+                "type",
+                "patti",
+                "rate",
+                "amount",
+                "mode",
+                "team",
+                "user",
+                "session",
+                "runs",
+                "yes_no",
+                "support",
+                "charge",
+            )
+        }
+        self.entry_vars["date"].set(date.today().strftime("%d-%m-%Y"))
+        self.entry_vars["type"].set("Match")
+        self.entry_vars["mode"].set("A")
+        self.entry_vars["charge"].set("0")
+        place_entry(self.entry_vars["date"], 40, 70, 76)
+        place_label("Match", 121, 72, 35)
+        initial_match = next(
+            (
+                row
+                for row in self.match_rows
+                if int(row["id"]) == initial_match_id
+            ),
+            self.match_rows[0] if self.match_rows else None,
+        )
+        self.entry_match_var = tk.StringVar(
+            value="" if initial_match is None else str(initial_match["code"])
+        )
+        self.entry_match_combo = place_combo(
+            self.entry_match_var,
+            [str(row["code"]) for row in self.match_rows],
+            156,
+            70,
+            88,
+        )
+        self.entry_match_combo.bind(
+            "<<ComboboxSelected>>", self.update_team_choices
+        )
+        self.cutting_book_var = tk.BooleanVar()
+        self.f8_enabled_var = tk.BooleanVar()
+        self.dibba_book_var = tk.BooleanVar()
+        tk.Checkbutton(
+            body,
+            text="Cutting Book",
+            variable=self.cutting_book_var,
+            bg="#d4d0c8",
+            font=("Tahoma", 8),
+            padx=0,
+            pady=0,
+        ).place(x=250, y=70)
+        tk.Checkbutton(
+            body,
+            text="F8",
+            variable=self.f8_enabled_var,
+            bg="#d4d0c8",
+            font=("Tahoma", 8),
+            padx=0,
+            pady=0,
+        ).place(x=350, y=70)
+        tk.Checkbutton(
+            body,
+            text="Dibba Book",
+            variable=self.dibba_book_var,
+            bg="#d4d0c8",
+            font=("Tahoma", 8),
+            padx=0,
+            pady=0,
+        ).place(x=385, y=70)
+
+        place_label("Book", 8, 96, 32)
+        tk.Label(
+            body,
+            textvariable=self.entry_book_var,
+            bg="#f0f0f0",
+            relief="sunken",
+            anchor="center",
+        ).place(x=40, y=93, width=30, height=21)
+        self.close_book_button = place_button(
+            "Close Book", self.toggle_book_closed, 74, 93, 75
+        )
+        place_button("New Book", self.add_book, 152, 93, 65)
+        self.book_mundi_var = tk.StringVar()
+        self.book_mundi_rate_var = tk.StringVar(value="0")
+        place_label("Mundi", 220, 96, 38)
+        place_entry(self.book_mundi_var, 259, 93, 48)
+        place_label("Mundi Rate", 310, 96, 63)
+        place_entry(self.book_mundi_rate_var, 376, 93, 47)
+        place_button("Save Book", self.save_book_details, 426, 93, 67)
+        place_label("Session", 8, 117, 50)
+        place_button("Add Session", self.add_entry_session, 60, 115, 80)
+        place_button("Select Session", self.select_entry_session, 143, 115, 86)
+        place_button("Meter Entry", self.prepare_meter_entry, 232, 115, 82)
+        self.book_status_var = tk.StringVar(value="Book is open")
+        ttk.Label(body, textvariable=self.book_status_var, background="#d4d0c8").place(
+            x=320, y=116, width=112, height=18
+        )
+
+        gray_panel = tk.Frame(body, bg="#808080", relief="sunken", bd=1)
+        gray_panel.place(x=500, y=60, width=128, height=318)
+
+        style = ttk.Style(window)
+        style.configure(
+            "EntryPopup.Treeview",
+            background="#808080",
+            fieldbackground="#808080",
+            foreground="#000000",
+            rowheight=19,
+            font=("Tahoma", 8),
+        )
+        style.map(
+            "EntryPopup.Treeview",
+            background=[("selected", "#f5a6e8")],
+            foreground=[("selected", "#000000")],
+        )
+        style.configure(
+            "EntryPopup.Treeview.Heading",
+            background="#f0f0f0",
+            foreground="#000000",
+            font=("Tahoma", 8, "bold"),
+            padding=(2, 1),
+        )
+
+        entries_frame = tk.Frame(body, bg="#d4d0c8")
+        entries_frame.place(x=8, y=139, width=486, height=190)
+        entry_columns = (
+            ("date", "DATE", 0),
+            ("sl", "SL", 34),
+            ("book", "BOOK", 0),
+            ("type", "TYPE", 0),
+            ("patti", "MD", 34),
+            ("rate", "RATE", 49),
+            ("amount", "AMOUNT", 62),
+            ("mode", "MODE", 0),
+            ("team", "TEAM", 0),
+            ("user", "NAME", 97),
+            ("team_a", "A", 32),
+            ("team_b", "B", 32),
+            ("session", "SESSION", 0),
+            ("runs", "RUNS", 0),
+            ("yes_no", "Y/N", 0),
+            ("support", "SUPP", 48),
+            ("charge", "CH", 0),
+            ("time", "AT TIME", 91),
+        )
+        self.entries_tree = ttk.Treeview(
+            entries_frame,
+            columns=tuple(column[0] for column in entry_columns),
+            displaycolumns=(
+                "sl",
+                "rate",
+                "amount",
+                "patti",
+                "support",
+                "user",
+                "team_a",
+                "team_b",
+                "time",
+            ),
+            show="headings",
+            selectmode="extended",
+            style="EntryPopup.Treeview",
+        )
+        for key, title, width in entry_columns:
+            self.entries_tree.heading(key, text=title)
+            self.entries_tree.column(
+                key, width=width, minwidth=0, stretch=False, anchor="w"
+            )
+        self.entries_tree.place(x=0, y=0, width=469, height=173)
+        entry_scroll = ttk.Scrollbar(
+            entries_frame, orient="vertical", command=self.entries_tree.yview
+        )
+        entry_scroll.place(x=469, y=0, width=17, height=173)
+        self.entries_tree.configure(yscrollcommand=entry_scroll.set)
+        horizontal_scroll = ttk.Scrollbar(
+            entries_frame, orient="horizontal", command=self.entries_tree.xview
+        )
+        horizontal_scroll.place(x=0, y=173, width=486, height=17)
+        self.entries_tree.configure(xscrollcommand=horizontal_scroll.set)
+        self.entries_tree.tag_configure("K", background="#ffff80")
+        self.entries_tree.tag_configure("L", background="#f5a6e8")
+        self.entries_tree.bind("<<TreeviewSelect>>", self.on_entry_selected)
+
+        self.entry_vars["patti"].set("")
+        self.entry_vars["rate"].set("")
+        self.entry_vars["amount"].set("")
+        self.entry_vars["team"].set("")
+        self.entry_vars["user"].set("")
+        self.entry_vars["session"].set("")
+        self.entry_vars["runs"].set("")
+        self.entry_vars["yes_no"].set("")
+        self.entry_vars["support"].set("")
+        self.team_combo = None
+        self.user_combo = None
+        self.entry_field_widgets = {}
+
+        self.entry_account_tree = ttk.Treeview(
+            body,
+            columns=("name", "charge", "team_a", "team_b"),
+            show="headings",
+            style="EntryPopup.Treeview",
+            height=14,
+        )
+        for key, title, width in (
+            ("name", "NAME", 78),
+            ("charge", "CH", 50),
+            ("team_a", "A", 56),
+            ("team_b", "B", 56),
+        ):
+            self.entry_account_tree.heading(key, text=title)
+            self.entry_account_tree.column(
+                key, width=width, minwidth=35, stretch=False, anchor="w"
+            )
+        self.entry_account_tree.place(x=634, y=8, width=250, height=326)
+        self.entry_popup_a_total_var = tk.StringVar(value="0")
+        self.entry_popup_b_total_var = tk.StringVar(value="0")
+        for label, variable, y in (
+            ("A", self.entry_popup_a_total_var, 343),
+            ("B", self.entry_popup_b_total_var, 365),
+        ):
+            tk.Label(
+                body, text=label, bg="#f0f0f0", relief="sunken", anchor="w"
+            ).place(x=634, y=y, width=37, height=20)
+            tk.Label(
+                body,
+                textvariable=variable,
+                bg="#f0f0f0",
+                relief="sunken",
+                anchor="e",
+            ).place(x=673, y=y, width=75, height=20)
+
+        place_entry(self.entry_vars["support"], 8, 337, 296)
+        for text, command, x, width in (
+            ("Delete", self.delete_entry, 306, 45),
+            ("Log", self.show_entry_log, 353, 40),
+            ("Print", self.print_entries, 395, 45),
+            ("Cancel", self.clear_entry_form, 442, 51),
+        ):
+            place_button(text, command, x, 336, width)
+
+        self.entry_field_widgets = {}
+        input_fields = (
+            ("P No.", "patti", 8, 44),
+            ("Rate", "rate", 56, 44),
+            ("Amount", "amount", 104, 55),
+        )
+        for label, key, x, width in input_fields:
+            place_label(label, x, 360, width)
+            self.entry_field_widgets[key] = place_entry(
+                self.entry_vars[key], x, 376, width
+            )
+        place_label("Mode", 163, 360, 38)
+        self.entry_vars["mode"].set("A")
+        self.entry_field_widgets["mode"] = place_combo(
+            self.entry_vars["mode"], ("K", "L", "A", "B", "Back", "Lay"), 163, 376, 38
+        )
+        place_label("Team", 204, 360, 57)
+        self.team_combo = place_combo(
+            self.entry_vars["team"], (), 204, 376, 57
+        )
+        self.entry_field_widgets["team"] = self.team_combo
+        place_label("Name", 264, 360, 85)
+        self.user_combo = place_combo(
+            self.entry_vars["user"],
+            [self.user_label(row) for row in self.user_rows],
+            264,
+            376,
+            85,
+        )
+        self.entry_field_widgets["user"] = self.user_combo
+        place_button("OK", self.save_entry, 353, 376, 40)
+        place_button("Reset", self.clear_entry_form, 395, 376, 48)
+        place_button("Status", self.show_entry_status, 445, 376, 50)
+        place_button(
+            "Close",
+            lambda: self.close_entry_panel_popup(window),
+            445,
+            399,
+            50,
+        )
+
+        session_fields = (
+            ("Session", "session", 8, 70),
+            ("Rate", "rate", 81, 48),
+            ("Runs", "runs", 132, 52),
+            ("Amount", "amount", 187, 59),
+        )
+        for label, key, x, width in session_fields:
+            place_label(label, x, 405, width)
+            widget = place_entry(self.entry_vars[key], x, 422, width)
+            if key in {"session", "rate", "runs"}:
+                self.entry_field_widgets[key] = widget
+        place_label("Y/N", 249, 405, 38)
+        self.entry_field_widgets["yes_no"] = place_combo(
+            self.entry_vars["yes_no"], ("", "Yes", "No"), 249, 422, 38
+        )
+        place_label("Name", 290, 405, 88)
+        self.user_combo = place_combo(
+            self.entry_vars["user"],
+            [self.user_label(row) for row in self.user_rows],
+            290,
+            422,
+            88,
+        )
+        self.entry_field_widgets["user"] = self.user_combo
+        place_button("OK", self.save_entry, 382, 422, 34)
+        place_button(
+            "View Trans.",
+            self.view_session_transactions,
+            418,
+            422,
+            77,
+        )
+
+        self.entry_team_a_var = tk.StringVar()
+        self.entry_team_b_var = tk.StringVar()
+        self.entry_team_totals_var = tk.StringVar()
+        self.entry_total_var = tk.StringVar()
+        self.entry_popup_mode = True
+        self.refresh_book_choices()
+        self.update_team_choices()
+        self.refresh_entries()
+        window.bind("<F8>", self.on_entry_f8)
 
     def refresh_state_ref_choices(self) -> None:
         combo = getattr(self, "user_state_ref_combo", None)
@@ -2384,9 +2891,8 @@ class BettingAssistant(tk.Tk):
         ttk.Button(button_row, text="Close", command=window.destroy).pack(side="left")
 
     def build_entries(self) -> None:
-        self.page_header(
-            "Entry panel", "Record match, session, or meter transactions"
-        )
+        self.entry_popup_mode = False
+        self.page_header("Entry panel", "Record match, session, or meter transactions")
         container = tk.Frame(self.content, bg=COLORS["background"])
         container.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.entry_id: int | None = None
@@ -2410,8 +2916,16 @@ class BettingAssistant(tk.Tk):
             ).pack(anchor="w")
             actions = tk.Frame(note, bg=COLORS["panel"])
             actions.pack(anchor="w", pady=(12, 0))
-            ttk.Button(actions, text="Go to Matches", command=lambda: self.show_page("Matches")).pack(side="left")
-            ttk.Button(actions, text="Go to Users", command=lambda: self.show_page("Users")).pack(side="left", padx=8)
+            ttk.Button(
+                actions,
+                text="Go to Matches",
+                command=lambda: self.show_page("Matches"),
+            ).pack(side="left")
+            ttk.Button(
+                actions,
+                text="Go to Users",
+                command=lambda: self.show_page("Users"),
+            ).pack(side="left", padx=8)
             return
 
         selector = tk.LabelFrame(
@@ -2591,7 +3105,9 @@ class BettingAssistant(tk.Tk):
         ttk.Button(actions, text="Print", command=self.print_entries).pack(side="left")
         ttk.Button(actions, text="Cancel", command=self.clear_entry_form).pack(side="left", padx=5)
         ttk.Button(actions, text="Status", command=self.show_entry_status).pack(side="left")
-        ttk.Button(actions, text="Close", command=lambda: self.show_page("Dashboard")).pack(side="left", padx=5)
+        ttk.Button(actions, text="Close", command=lambda: self.show_page("Dashboard")).pack(
+            side="left", padx=5
+        )
         ttk.Button(actions, text="Runs", command=self.prepare_runs_entry).pack(side="left", padx=5)
         ttk.Button(actions, text="Fancy", command=self.prepare_fancy_entry).pack(side="left")
         ttk.Button(actions, text="+/-", command=self.toggle_entry_back_lay).pack(side="left", padx=5)
@@ -2681,7 +3197,17 @@ class BettingAssistant(tk.Tk):
     def selected_match_id(self) -> int | None:
         label = self.entry_match_var.get()
         row = next((item for item in self.match_rows if self.match_label(item) == label), None)
+        if row is None:
+            row = next(
+                (item for item in self.match_rows if str(item["code"]) == label),
+                None,
+            )
         return None if row is None else int(row["id"])
+
+    def entry_dialog_parent(self) -> tk.Misc:
+        if self.entry_popup is not None and self.entry_popup.winfo_exists():
+            return self.entry_popup
+        return self
 
     def update_team_choices(self, _event: tk.Event | None = None) -> None:
         if not hasattr(self, "entry_match_var") or self.team_combo is None:
@@ -2771,10 +3297,14 @@ class BettingAssistant(tk.Tk):
                 self.f8_enabled_var.get(),
             )
         except ValueError as error:
-            messagebox.showerror("Check book details", str(error), parent=self)
+            messagebox.showerror(
+                "Check book details", str(error), parent=self.entry_dialog_parent()
+            )
             return
         except sqlite3.Error as error:
-            messagebox.showerror("Could not save book", str(error), parent=self)
+            messagebox.showerror(
+                "Could not save book", str(error), parent=self.entry_dialog_parent()
+            )
             return
         self.on_book_changed()
 
@@ -2788,7 +3318,7 @@ class BettingAssistant(tk.Tk):
         if closing and not messagebox.askyesno(
             "Close book",
             "Close this book to new entries? You can reopen it later.",
-            parent=self,
+            parent=self.entry_dialog_parent(),
         ):
             return
         DB.set_book_closed(match_id, book_no, closing)
@@ -2826,16 +3356,22 @@ class BettingAssistant(tk.Tk):
         match_id = self.selected_match_id()
         if match_id is None:
             return
-        name = simpledialog.askstring("Add session", "Session name:", parent=self)
+        name = simpledialog.askstring(
+            "Add session", "Session name:", parent=self.entry_dialog_parent()
+        )
         if name is None:
             return
         try:
             DB.save_entry_session(match_id, name)
         except ValueError as error:
-            messagebox.showerror("Check session name", str(error), parent=self)
+            messagebox.showerror(
+                "Check session name", str(error), parent=self.entry_dialog_parent()
+            )
             return
         except sqlite3.Error as error:
-            messagebox.showerror("Could not save session", str(error), parent=self)
+            messagebox.showerror(
+                "Could not save session", str(error), parent=self.entry_dialog_parent()
+            )
             return
         self.entry_vars["type"].set("Session")
         self.entry_vars["session"].set(name.strip())
@@ -2848,18 +3384,20 @@ class BettingAssistant(tk.Tk):
         try:
             sessions = DB.list_entry_sessions(match_id)
         except sqlite3.Error as error:
-            messagebox.showerror("Could not load sessions", str(error), parent=self)
+            messagebox.showerror(
+                "Could not load sessions", str(error), parent=self.entry_dialog_parent()
+            )
             return
         if not sessions:
             messagebox.showinfo(
                 "No sessions",
                 "Add a session name or save a session entry first.",
-                parent=self,
+                parent=self.entry_dialog_parent(),
             )
             return
-        window = tk.Toplevel(self)
+        window = tk.Toplevel(self.entry_dialog_parent())
         window.title("Select Session")
-        window.transient(self)
+        window.transient(self.entry_dialog_parent())
         window.grab_set()
         window.configure(bg=COLORS["background"])
         session_list = tk.Listbox(
@@ -2902,7 +3440,7 @@ class BettingAssistant(tk.Tk):
             messagebox.showinfo(
                 "Select a session",
                 "Enter or select a session name to view its transactions.",
-                parent=self,
+                parent=self.entry_dialog_parent(),
             )
             return
         self.show_entry_transactions(f"Session transactions - {session}", session=session)
@@ -2922,9 +3460,13 @@ class BettingAssistant(tk.Tk):
                 session=session,
             )
         except (ValueError, sqlite3.Error) as error:
-            messagebox.showerror("Could not load transactions", str(error), parent=self)
+            messagebox.showerror(
+                "Could not load transactions",
+                str(error),
+                parent=self.entry_dialog_parent(),
+            )
             return
-        window = tk.Toplevel(self)
+        window = tk.Toplevel(self.entry_dialog_parent())
         window.title(title)
         window.geometry("1050x420")
         window.configure(bg=COLORS["background"])
@@ -2989,18 +3531,18 @@ class BettingAssistant(tk.Tk):
         )
         team_a = teams[0] if teams else "A"
         team_b = teams[1] if len(teams) > 1 else "B"
-        self.entries_tree.heading("team_a", text=team_a)
-        self.entries_tree.heading("team_b", text=team_b)
-        self.entry_team_a_var.set(f"{team_a}: Not calculated")
-        self.entry_team_b_var.set(f"{team_b}: Not calculated")
+        popup_mode = getattr(self, "entry_popup_mode", False)
+        self.entries_tree.heading("team_a", text="A" if popup_mode else team_a)
+        self.entries_tree.heading("team_b", text="B" if popup_mode else team_b)
+        totals = calculate_entry_totals(rows, team_a, team_b)
+        self.entry_team_a_var.set(f"{team_a}: {money(totals.team_a)}")
+        self.entry_team_b_var.set(f"{team_b}: {money(totals.team_b)}")
+        if popup_mode:
+            self.entry_popup_a_total_var.set(money(totals.team_a))
+            self.entry_popup_b_total_var.set(money(totals.team_b))
         self.entries_tree.delete(*self.entries_tree.get_children())
-        user_totals: dict[int, dict[str, Any]] = {}
         for index, row in enumerate(rows, start=1):
-            account = user_totals.setdefault(
-                int(row["user_id"]),
-                {"name": row["user_name"], "charge": 0.0},
-            )
-            account["charge"] += float(row["charge"])
+            amount_a, amount_b = totals.entry_amounts[int(row["id"])]
             self.entries_tree.insert(
                 "", "end", iid=str(row["id"]),
                 values=(
@@ -3014,8 +3556,8 @@ class BettingAssistant(tk.Tk):
                     row["mode"],
                     row["team"],
                     row["user_name"],
-                    "Not calculated",
-                    "Not calculated",
+                    money(amount_a),
+                    money(amount_b),
                     row["session"],
                     row["runs"],
                     row["yes_no"],
@@ -3027,25 +3569,23 @@ class BettingAssistant(tk.Tk):
             )
         self.entry_account_tree.delete(*self.entry_account_tree.get_children())
         for account in sorted(
-            user_totals.values(), key=lambda item: item["name"].casefold()
+            totals.users.values(), key=lambda item: item.name.casefold()
         ):
             self.entry_account_tree.insert(
                 "",
                 "end",
                 values=(
-                    account["name"],
-                    money(account["charge"]),
-                    "Not calculated",
-                    "Not calculated",
+                    account.name,
+                    money(account.charge),
+                    money(account.team_a),
+                    money(account.team_b),
                 ),
             )
-        total = sum(float(row["amount"]) for row in rows)
-        total_charge = sum(float(row["charge"]) for row in rows)
         self.entry_total_var.set(
-            f"Book {book_no}: {len(rows)} entries | Gross amount: {money(total)} | CH: {money(total_charge)}"
+            f"Book {book_no}: {len(rows)} entries | Gross amount: {money(totals.gross_amount)} | CH: {money(totals.total_charge)}"
         )
         self.entry_team_totals_var.set(
-            f"{team_a}: Not calculated     {team_b}: Not calculated"
+            f"{team_a}: {money(totals.team_a)}     {team_b}: {money(totals.team_b)}"
         )
 
     def on_entry_selected(self, _event: tk.Event) -> None:
@@ -3057,7 +3597,10 @@ class BettingAssistant(tk.Tk):
         if row is None:
             return
         self.entry_id = entry_id
-        self.entry_vars["date"].set(row["entry_date"])
+        entry_date = row["entry_date"]
+        if getattr(self, "entry_popup_mode", False):
+            entry_date = date.fromisoformat(entry_date).strftime("%d-%m-%Y")
+        self.entry_vars["date"].set(entry_date)
         self.entry_vars["type"].set(row["entry_type"])
         self.entry_vars["patti"].set(row["patti_number"])
         self.entry_vars["rate"].set(str(row["rate"]))
@@ -3077,7 +3620,15 @@ class BettingAssistant(tk.Tk):
     def clear_entry_form(self) -> None:
         self.entry_id = None
         for key, variable in self.entry_vars.items():
-            variable.set(date.today().isoformat() if key == "date" else "")
+            if key == "date":
+                value = (
+                    date.today().strftime("%d-%m-%Y")
+                    if getattr(self, "entry_popup_mode", False)
+                    else date.today().isoformat()
+                )
+            else:
+                value = ""
+            variable.set(value)
         self.entry_vars["type"].set("Match")
         self.entry_vars["mode"].set("A")
         self.entry_vars["charge"].set("0")
@@ -3097,7 +3648,13 @@ class BettingAssistant(tk.Tk):
             user = next((item for item in self.user_rows if self.user_label(item) == user_label), None)
             if user is None:
                 raise ValueError("Select a user.")
-            date.fromisoformat(self.entry_vars["date"].get().strip())
+            entry_date_text = self.entry_vars["date"].get().strip()
+            try:
+                entry_date = date.fromisoformat(entry_date_text)
+            except ValueError:
+                if not getattr(self, "entry_popup_mode", False):
+                    raise
+                entry_date = datetime.strptime(entry_date_text, "%d-%m-%Y").date()
             rate = float(self.entry_vars["rate"].get())
             amount = float(self.entry_vars["amount"].get())
             if rate <= 0 or amount <= 0:
@@ -3110,7 +3667,7 @@ class BettingAssistant(tk.Tk):
                 "match_id": match_id,
                 "book_no": book_no,
                 "user_id": int(user["id"]),
-                "entry_date": self.entry_vars["date"].get().strip(),
+                "entry_date": entry_date.isoformat(),
                 "entry_type": entry_type,
                 "patti_number": self.entry_vars["patti"].get().strip(),
                 "rate": rate,
@@ -3129,10 +3686,14 @@ class BettingAssistant(tk.Tk):
                 raise ValueError("Enter a session name for a session entry.")
             DB.save_entry(self.entry_id, values)
         except ValueError as error:
-            messagebox.showerror("Check entry details", str(error), parent=self)
+            messagebox.showerror(
+                "Check entry details", str(error), parent=self.entry_dialog_parent()
+            )
             return
         except sqlite3.Error as error:
-            messagebox.showerror("Could not save entry", str(error), parent=self)
+            messagebox.showerror(
+                "Could not save entry", str(error), parent=self.entry_dialog_parent()
+            )
             return
         self.refresh_entries()
         self.clear_entry_form()
@@ -3140,9 +3701,17 @@ class BettingAssistant(tk.Tk):
     def delete_entry(self) -> None:
         selected = self.entries_tree.selection()
         if not selected:
-            messagebox.showinfo("Select entries", "Choose one or more entries to delete.", parent=self)
+            messagebox.showinfo(
+                "Select entries",
+                "Choose one or more entries to delete.",
+                parent=self.entry_dialog_parent(),
+            )
             return
-        if not messagebox.askyesno("Delete entries", f"Delete {len(selected)} selected entry(s)?", parent=self):
+        if not messagebox.askyesno(
+            "Delete entries",
+            f"Delete {len(selected)} selected entry(s)?",
+            parent=self.entry_dialog_parent(),
+        ):
             return
         for entry_id in selected:
             DB.delete_entry(int(entry_id))
@@ -3151,18 +3720,26 @@ class BettingAssistant(tk.Tk):
 
     def modify_entry(self) -> None:
         if self.entry_id is None:
-            messagebox.showinfo("Select an entry", "Choose an entry to modify.", parent=self)
+            messagebox.showinfo(
+                "Select an entry",
+                "Choose an entry to modify.",
+                parent=self.entry_dialog_parent(),
+            )
             return
         self.save_entry()
 
     def show_entry_log(self) -> None:
-        self.show_logs("entry", self.entry_id)
+        self.show_logs(
+            "entry", self.entry_id, parent=self.entry_dialog_parent()
+        )
 
     def print_entries(self) -> None:
         try:
             self.print_tree(self.entries_tree, "Entry Panel")
         except (OSError, RuntimeError) as error:
-            messagebox.showerror("Print preview failed", str(error), parent=self)
+            messagebox.showerror(
+                "Print preview failed", str(error), parent=self.entry_dialog_parent()
+            )
 
     def show_entry_status(self) -> None:
         if self.entry_id is not None:
@@ -3178,7 +3755,7 @@ class BettingAssistant(tk.Tk):
                 messagebox.showinfo(
                     "Entry status",
                     f'Saved entry #{row["id"]}\nCreated: {row["created_at"]}\nBook: {row["book_no"]}',
-                    parent=self,
+                    parent=self.entry_dialog_parent(),
                 )
                 return
         match_id = self.selected_match_id()
@@ -3188,7 +3765,7 @@ class BettingAssistant(tk.Tk):
         messagebox.showinfo(
             "Entry status",
             f'Book {book["book_no"]}: {"Closed" if book["is_closed"] else "Open"}',
-            parent=self,
+            parent=self.entry_dialog_parent(),
         )
 
     def open_declaration_window(self) -> None:
@@ -4435,6 +5012,19 @@ class BettingAssistant(tk.Tk):
 def main() -> int:
     try:
         activation = load_activation()
+    except ActivationExpiredError as error:
+        if error.plan != "demo":
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("Activation expired", str(error), parent=root)
+            root.destroy()
+            return 1
+        root = tk.Tk()
+        root.withdraw()
+        activation = prompt_for_license_upgrade(root)
+        root.destroy()
+        if activation is None:
+            return 1
     except LicenseError as error:
         root = tk.Tk()
         root.withdraw()
